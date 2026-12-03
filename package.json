@@ -1,0 +1,89 @@
+{
+  "name": "@fgiova/undici-cookie-agent",
+  "description": "tough-cookie CookieJar support for undici 7 and 8, sending every cookie that shares a name across paths.",
+  "version": "0.0.0",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "module": "./dist/esm/index.mjs",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.mts",
+        "default": "./dist/esm/index.mjs"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && esmBuilder --target es2022",
+    "lint": "biome ci ./src ./test",
+    "fix": "biome check --write ./src ./test",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "prepare": "tap build",
+    "test": "tap",
+    "test:coverage": "tap --coverage-report=lcovonly --coverage-report=text"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fgiova/undici-cookie-agent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fgiova/undici-cookie-agent/issues"
+  },
+  "homepage": "https://github.com/fgiova/undici-cookie-agent#readme",
+  "author": "Francesco Giovannini <fgiova@fgiova.com>",
+  "license": "MIT",
+  "keywords": [
+    "undici",
+    "cookie",
+    "cookies",
+    "tough-cookie",
+    "cookiejar",
+    "interceptor",
+    "fetch"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "tough-cookie": "^4.0.0 || ^5.0.0 || ^6.0.0",
+    "undici": "^7.0.0 || ^8.0.0"
+  },
+  "tap": {
+    "show-full-coverage": true,
+    "files": [
+      "test/unit/**/*.ts"
+    ],
+    "exclude": [
+      "test/helpers/**/*"
+    ],
+    "plugin": [
+      "!@tapjs/typescript"
+    ]
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "@fgiova/cjs-esm-ts-builder": "1.2.0",
+    "@semantic-release/changelog": "^6.0.3",
+    "@semantic-release/git": "^10.0.1",
+    "@semantic-release/npm": "^13.2.0",
+    "@types/node": "22.20.7",
+    "conventional-changelog-conventionalcommits": "^10.4.1",
+    "fastify": "^5.12.8",
+    "semantic-release": "^25.0.9",
+    "tap": "^21.8.1",
+    "tough-cookie": "6.1.0",
+    "typescript": "7.0.2",
+    "undici": "8.14.0",
+    "undici__v7": "npm:undici@7.30.3"
+  }
+}
