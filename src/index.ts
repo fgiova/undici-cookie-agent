@@ -25,39 +25,28 @@ function validateCookieOptions(options: CookieOptions | undefined): CookieJar {
 	return jar;
 }
 
+type RequestHeaders = Dispatcher.DispatchOptions["headers"];
+
+const isCookieName = (name: string) => name.toLowerCase() === "cookie";
+
 // undici accepts headers as an object, a flat [name, value, ...] array or an iterable of [name, value] pairs
-// (an array of tuples included, told apart by its first item, as undici does). The output is a flat array,
-// so repeated headers pass through unchanged.
-function splitHeaders(input: Dispatcher.DispatchOptions["headers"]): {
-	cookies: string[];
-	headers: string[];
-} {
-	const cookies: string[] = [];
-	const headers: string[] = [];
+// (an array of tuples included, told apart by its first item). The result keeps the caller's shape, except
+// an iterable, which may be readable only once: it becomes an object, repeated names merged into arrays.
+function withCookieHeader(
+	jar: CookieJar,
+	input: RequestHeaders,
+	requestUrl: string,
+): RequestHeaders {
+	const flat = Array.isArray(input) && !Array.isArray(input[0]);
+	const pairs: [string, unknown][] = [];
 
-	const add = (name: unknown, value: unknown) => {
-		const isCookie = String(name).toLowerCase() === "cookie";
-
-		for (const item of Array.isArray(value) ? value : [value]) {
-			if (typeof item !== "string" && typeof item !== "number") {
-				continue;
-			}
-
-			if (isCookie) {
-				cookies.push(String(item));
-			} else {
-				headers.push(String(name), String(item));
-			}
-		}
-	};
-
-	if (Array.isArray(input) && !Array.isArray(input[0])) {
+	if (flat) {
 		if (input.length % 2 !== 0) {
 			throw new TypeError("headers array must be even");
 		}
 
 		for (let i = 0; i < input.length; i += 2) {
-			add(input[i], input[i + 1]);
+			pairs.push([String(input[i]), input[i + 1]]);
 		}
 	} else if (input) {
 		const entries =
@@ -66,11 +55,52 @@ function splitHeaders(input: Dispatcher.DispatchOptions["headers"]): {
 				: Object.entries(input);
 
 		for (const [name, value] of entries) {
-			add(name, value);
+			pairs.push([String(name), value]);
 		}
 	}
 
-	return { cookies, headers };
+	const passed = pairs.reduce<string[]>((items, [name, value]) => {
+		if (isCookieName(name)) {
+			for (const item of Array.isArray(value) ? value : [value]) {
+				if (typeof item === "string" || typeof item === "number") {
+					items.push(String(item));
+				}
+			}
+		}
+
+		return items;
+	}, []);
+	const cookieHeader = createCookieHeaderValue(jar, passed, requestUrl);
+	const iterable = !flat && input != null && Symbol.iterator in input;
+
+	if (
+		cookieHeader === "" &&
+		!iterable &&
+		!pairs.some(([name]) => isCookieName(name))
+	) {
+		return input;
+	}
+
+	const headers = pairs.filter(([name]) => !isCookieName(name));
+
+	if (cookieHeader !== "") {
+		headers.push(["cookie", cookieHeader]);
+	}
+
+	if (flat) {
+		return headers.flat() as string[];
+	}
+
+	const merged = new Map<string, unknown>();
+
+	for (const [name, value] of headers) {
+		merged.set(
+			name,
+			merged.has(name) ? [merged.get(name), value].flat() : value,
+		);
+	}
+
+	return Object.fromEntries(merged) as RequestHeaders;
 }
 
 // RFC 6265 §5.4: send every matching jar cookie, most specific path first; a caller-passed cookie replaces
@@ -204,15 +234,16 @@ export function cookie(
 				`${new URL(String(dispatchOptions.origin)).origin}${dispatchOptions.path}`,
 			).toString();
 
-			const { cookies, headers } = splitHeaders(dispatchOptions.headers);
-			const cookieHeader = createCookieHeaderValue(jar, cookies, requestUrl);
-
-			if (cookieHeader !== "") {
-				headers.push("cookie", cookieHeader);
-			}
+			const headers = withCookieHeader(
+				jar,
+				dispatchOptions.headers,
+				requestUrl,
+			);
 
 			return dispatch(
-				{ ...dispatchOptions, headers },
+				headers === dispatchOptions.headers
+					? dispatchOptions
+					: { ...dispatchOptions, headers },
 				new CookieHandler(jar, requestUrl, handler),
 			);
 		};

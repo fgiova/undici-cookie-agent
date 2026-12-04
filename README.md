@@ -64,6 +64,12 @@ const ownJarAgent = new CookieAgent();
 
 `CookieHandler` is not exported, and undici 6 is not supported. Unlike http-cookie-agent, `new CookieAgent()` without `cookies` is not a plain `Agent`: it handles cookies with a jar of its own.
 
+Other differences, visible to whatever reads the request headers after `cookie()` (a `MockAgent` call history or reply callback, a later interceptor):
+
+- When the jar has no cookie for the request and none is passed, no `Cookie` header is added. http-cookie-agent sends `cookie: ""`.
+- Headers keep the shape the caller gave them: an object stays an object, a flat array stays a flat array. With no cookie to add or replace, they pass through untouched. An iterable of `[name, value]` pairs becomes an object, repeated names merged into an array value. http-cookie-agent always passes an object.
+- On a redirect hop, undici's redirect interceptor passes the headers as a flat array, and this package keeps that shape.
+
 ## License
 
 MIT

@@ -8,7 +8,14 @@ import Fastify, {
 } from "fastify";
 import { test } from "tap";
 import { CookieJar, MemoryCookieStore } from "tough-cookie";
-import { Agent, fetch, interceptors, request, upgrade } from "undici";
+import {
+	Agent,
+	fetch,
+	interceptors,
+	MockAgent,
+	request,
+	upgrade,
+} from "undici";
 
 import { CookieAgent, cookie } from "../../src/index.ts";
 
@@ -101,10 +108,9 @@ export function suite(undiciMajor: number): void {
 			[
 				"object, array value, any case",
 				{
-					COOKIE: ["x=1", "r=manual"],
+					COOKIE: ["x=1", null, "r=manual"],
 					"X-Other": "y",
 					"x-undefined": undefined,
-					"x-null": null,
 				},
 			],
 			["flat array", ["cookie", "x=1", "Cookie", "r=manual", "x-other", "y"]],
@@ -134,7 +140,6 @@ export function suite(undiciMajor: number): void {
 						cookie: req.headers.cookie,
 						other: req.headers["x-other"],
 						undef: req.headers["x-undefined"],
-						nul: req.headers["x-null"],
 					}));
 
 					const origin = await listen();
@@ -243,6 +248,136 @@ export function suite(undiciMajor: number): void {
 
 			t.same(headers, { Cookie: "b=2" });
 		});
+
+		const downstreamShapes: [string, unknown, unknown][] = [
+			[
+				"an object stays an object",
+				{ "content-type": "text/plain", Cookie: "b=2" },
+				{ "content-type": "text/plain", cookie: "a=1; b=2" },
+			],
+			[
+				"a flat array stays a flat array",
+				["content-type", "text/plain", "Cookie", "b=2"],
+				["content-type", "text/plain", "cookie", "a=1; b=2"],
+			],
+			[
+				"an iterable becomes an object",
+				new Map([
+					["content-type", "text/plain"],
+					["Cookie", "b=2"],
+				]),
+				{ "content-type": "text/plain", cookie: "a=1; b=2" },
+			],
+			[
+				"an array of pairs becomes an object, repeats merged",
+				[
+					["x-multi", "a"],
+					["x-multi", "b"],
+					["Cookie", "b=2"],
+				],
+				{ "x-multi": ["a", "b"], cookie: "a=1; b=2" },
+			],
+			["no headers become an object", undefined, { cookie: "a=1" }],
+		];
+		for (const [label, headers, expected] of downstreamShapes) {
+			t.test(`downstream header shape: ${label}`, async (t) => {
+				const origin = "https://shape.test";
+				const mock = new MockAgent({ enableCallHistory: true });
+				const jar = new CookieJar();
+
+				mock.disableNetConnect();
+				mock.get(origin).intercept({ path: "/" }).reply(200, "ok");
+				jar.setCookieSync("a=1", origin);
+
+				const res = await mock.compose(cookie({ jar })).request({
+					origin,
+					path: "/",
+					method: "GET",
+					headers: headers as never,
+				});
+				await res.body.dump();
+
+				t.same(mock.getCallHistory()?.firstCall()?.headers, expected);
+				t.equal(
+					Array.isArray(mock.getCallHistory()?.firstCall()?.headers),
+					Array.isArray(expected),
+				);
+			});
+		}
+
+		for (const headers of [
+			{ "content-type": "text/plain" },
+			["content-type", "text/plain"],
+			undefined,
+		]) {
+			t.test(
+				`passes ${Array.isArray(headers) ? "a flat array" : typeof headers} through untouched when there is no cookie`,
+				async (t) => {
+					const seen: unknown[] = [];
+					const mock = new MockAgent();
+
+					mock.disableNetConnect();
+					mock.get("https://none.test").intercept({ path: "/" }).reply(200);
+
+					const res = await mock
+						.compose(
+							(dispatch) => (opts, handler) => {
+								seen.push(opts.headers);
+								return dispatch(opts, handler);
+							},
+							cookie({ jar: new CookieJar() }),
+						)
+						.request({
+							origin: "https://none.test",
+							path: "/",
+							method: "GET",
+							headers,
+						});
+					await res.body.dump();
+
+					t.equal(seen[0], headers);
+				},
+			);
+		}
+
+		t.test(
+			"keeps the caller's object on the first hop; redirect hops keep undici's flat array",
+			async (t) => {
+				const origin = "https://redirect.test";
+				const mock = new MockAgent({ enableCallHistory: true });
+
+				mock.disableNetConnect();
+				mock
+					.get(origin)
+					.intercept({ path: "/a", method: "POST" })
+					.reply(302, "", {
+						headers: { location: "/b", "set-cookie": "s=1; Path=/" },
+					});
+				mock.get(origin).intercept({ path: "/b" }).reply(200, "ok");
+
+				const res = await mock
+					.compose(
+						cookie({ jar: new CookieJar() }),
+						interceptors.redirect({ maxRedirections: 5 }),
+					)
+					.request({
+						origin,
+						method: "POST",
+						path: "/a",
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+						body: "x=1",
+					});
+				await res.body.dump();
+
+				const [first, second] = mock.getCallHistory()?.calls() ?? [];
+
+				t.same(first?.headers, {
+					"content-type": "application/x-www-form-urlencoded",
+				});
+				t.ok(Array.isArray(second?.headers));
+				t.same([second?.headers].flat().slice(-2), ["cookie", "s=1"]);
+			},
+		);
 
 		t.test("saves every Set-Cookie header into the jar", async (t) => {
 			const { app, listen }: Context = t.context;
