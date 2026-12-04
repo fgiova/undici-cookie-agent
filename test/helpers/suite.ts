@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import Fastify, {
 	type FastifyInstance,
@@ -7,9 +8,10 @@ import Fastify, {
 	type FastifyRequest,
 } from "fastify";
 import { test } from "tap";
-import { CookieJar, MemoryCookieStore } from "tough-cookie";
+import { CookieJar } from "tough-cookie";
 import {
 	Agent,
+	type Dispatcher,
 	fetch,
 	interceptors,
 	MockAgent,
@@ -18,6 +20,10 @@ import {
 } from "undici";
 
 import { CookieAgent, cookie } from "../../src/index.ts";
+import {
+	DelayedAsyncCookieStore,
+	type DelayedAsyncCookieStoreOptions,
+} from "./async-store.ts";
 
 const echoCookie = async (req: FastifyRequest) =>
 	req.headers.cookie ?? "<none>";
@@ -37,6 +43,19 @@ function redirectThenEcho(app: FastifyInstance): void {
 }
 
 const withCookies = (jar: CookieJar) => new Agent().compose(cookie({ jar }));
+
+const asyncJar = (options?: DelayedAsyncCookieStoreOptions) =>
+	new CookieJar(new DelayedAsyncCookieStore(options));
+
+const jarKinds: [string, () => CookieJar][] = [
+	["synchronous", () => new CookieJar()],
+	["asynchronous", () => asyncJar()],
+];
+
+const notReached = (t: { fail: (message: string) => void }) => async () => {
+	t.fail("the request reached the server");
+	return "";
+};
 
 export function suite(undiciMajor: number): void {
 	test(`undici ${undiciMajor}`, async (t) => {
@@ -60,49 +79,54 @@ export function suite(undiciMajor: number): void {
 			t.equal(Number(version.split(".")[0]), undiciMajor);
 		});
 
-		t.test(
-			"sends every same-name cookie across paths, most specific first",
-			async (t) => {
-				const { app, listen }: Context = t.context;
+		for (const [kind, createJar] of jarKinds) {
+			t.test(
+				`sends every same-name cookie across paths, most specific first (${kind} store)`,
+				async (t) => {
+					const { app, listen }: Context = t.context;
 
-				app.get("/login/step", echoCookie);
+					app.get("/login/step", echoCookie);
 
-				const origin = await listen();
-				const jar = new CookieJar();
+					const origin = await listen();
+					const jar = createJar();
 
-				jar.setCookieSync("r=root; Path=/", origin);
-				jar.setCookieSync("r=scoped; Path=/login", `${origin}/login/`);
+					await jar.setCookie("r=root; Path=/", origin);
+					await jar.setCookie("r=scoped; Path=/login", `${origin}/login/`);
 
-				const res = await request(`${origin}/login/step`, {
-					dispatcher: withCookies(jar),
-				});
+					const res = await request(`${origin}/login/step`, {
+						dispatcher: withCookies(jar),
+					});
 
-				t.equal(await res.body.text(), "r=scoped; r=root");
-			},
-		);
+					t.equal(await res.body.text(), "r=scoped; r=root");
+				},
+			);
 
-		t.test(
-			"a passed cookie replaces every jar cookie with that name and goes last",
-			async (t) => {
-				const { app, listen }: Context = t.context;
+			t.test(
+				`a passed cookie replaces every jar cookie with that name and goes last (${kind} store)`,
+				async (t) => {
+					const { app, listen }: Context = t.context;
 
-				app.get("/login/step", echoCookie);
+					app.get("/login/step", echoCookie);
 
-				const origin = await listen();
-				const jar = new CookieJar();
+					const origin = await listen();
+					const jar = createJar();
 
-				jar.setCookieSync("r=root; Path=/", origin);
-				jar.setCookieSync("r=scoped; Path=/login", `${origin}/login/`);
-				jar.setCookieSync("a=1", origin);
+					await jar.setCookie("r=root; Path=/", origin);
+					await jar.setCookie("r=scoped; Path=/login", `${origin}/login/`);
+					await jar.setCookie("a=1", origin);
 
-				const res = await request(`${origin}/login/step`, {
-					dispatcher: withCookies(jar),
-					headers: { Cookie: "r=manual" },
-				});
+					const headers = { Cookie: "r=manual" };
 
-				t.equal(await res.body.text(), "a=1; r=manual");
-			},
-		);
+					const res = await request(`${origin}/login/step`, {
+						dispatcher: withCookies(jar),
+						headers,
+					});
+
+					t.equal(await res.body.text(), "a=1; r=manual");
+					t.same(headers, { Cookie: "r=manual" });
+				},
+			);
+		}
 
 		const headerShapes: [string, unknown][] = [
 			[
@@ -393,32 +417,34 @@ export function suite(undiciMajor: number): void {
 			t.equal(jar.getCookieStringSync(`${origin}/p/x`), "k2=v2; k1=v1");
 		});
 
-		t.test(
-			"saves Set-Cookie from a redirect hop and sends it on the next hop (compose(cookie, redirect))",
-			async (t) => {
-				const { app, listen }: Context = t.context;
+		for (const [kind, createJar] of jarKinds) {
+			t.test(
+				`saves Set-Cookie from a redirect hop and sends it on the next hop (compose(cookie, redirect), ${kind} store)`,
+				async (t) => {
+					const { app, listen }: Context = t.context;
 
-				redirectThenEcho(app);
+					redirectThenEcho(app);
 
-				const origin = await listen();
-				const jar = new CookieJar();
+					const origin = await listen();
+					const jar = createJar();
 
-				jar.setCookieSync("r=root; Path=/", origin);
+					await jar.setCookie("r=root; Path=/", origin);
 
-				const agent = new Agent().compose(
-					cookie({ jar }),
-					interceptors.redirect({ maxRedirections: 2 }),
-				);
+					const agent = new Agent().compose(
+						cookie({ jar }),
+						interceptors.redirect({ maxRedirections: 2 }),
+					);
 
-				const res = await request(`${origin}/login`, { dispatcher: agent });
+					const res = await request(`${origin}/login`, { dispatcher: agent });
 
-				t.equal(await res.body.text(), "r=scoped; r=root");
-				t.equal(
-					jar.getCookieStringSync(`${origin}/login/step`),
-					"r=scoped; r=root",
-				);
-			},
-		);
+					t.equal(await res.body.text(), "r=scoped; r=root");
+					t.equal(
+						await jar.getCookieString(`${origin}/login/step`),
+						"r=scoped; r=root",
+					);
+				},
+			);
+		}
 
 		// compose() wraps left to right, so the last interceptor is the outermost and only sees the first hop.
 		t.test(
@@ -600,18 +626,437 @@ export function suite(undiciMajor: number): void {
 		);
 
 		t.test(
-			"rejects an asynchronous store when the interceptor is created",
+			"cookie() and CookieAgent share an asynchronous store",
 			async (t) => {
-				const store = new MemoryCookieStore();
-				store.synchronous = false;
+				const { app, listen }: Context = t.context;
 
-				const message = "an asynchronous cookie store is not supported.";
+				app.get("/set", setCookie("k=v"));
+				app.get("/echo", echoCookie);
 
-				t.throws(() => cookie({ jar: new CookieJar(store) }), { message });
-				t.throws(
-					() => new CookieAgent({ cookies: { jar: new CookieJar(store) } }),
-					{ message },
+				const origin = await listen();
+				const jar = asyncJar();
+				const agent = new CookieAgent({ cookies: { jar } });
+
+				const empty = await request(`${origin}/echo`, { dispatcher: agent });
+
+				t.equal(await empty.body.text(), "<none>");
+
+				const set = await request(`${origin}/set`, {
+					dispatcher: withCookies(jar),
+				});
+				await set.body.dump();
+
+				const sent = await request(`${origin}/echo`, { dispatcher: agent });
+
+				t.equal(await sent.body.text(), "k=v");
+
+				await agent.close();
+			},
+		);
+
+		t.test(
+			"an asynchronous store holds the response until its cookies are saved, body intact",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+				const body = "x".repeat(1024 * 1024);
+
+				app.get("/", async (_req, reply) =>
+					reply.header("set-cookie", ["k1=v1", "k2=v2"]).send(body),
 				);
+
+				const origin = await listen();
+				const jar = asyncJar();
+
+				const res = await request(origin, { dispatcher: withCookies(jar) });
+
+				t.equal(await jar.getCookieString(origin), "k1=v1; k2=v2");
+				t.equal(await res.body.text(), body);
+			},
+		);
+
+		t.test(
+			"saves Set-Cookie from a HEAD response with an asynchronous store",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+
+				app.get("/", setCookie("k=v"));
+
+				const origin = await listen();
+				const jar = asyncJar();
+
+				const res = await request(origin, {
+					dispatcher: withCookies(jar),
+					method: "HEAD",
+				});
+				await res.body.dump();
+
+				t.equal(res.statusCode, 200);
+				t.equal(await jar.getCookieString(origin), "k=v");
+			},
+		);
+
+		t.test(
+			"a failing asynchronous getCookies rejects the request before it is sent",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+
+				app.get("/", notReached(t));
+
+				const origin = await listen();
+				const jar = asyncJar({ failFindCookies: new Error("find failed") });
+				const controller = new AbortController();
+
+				await t.rejects(
+					request(origin, {
+						dispatcher: withCookies(jar),
+						signal: controller.signal,
+					}),
+					{ message: "find failed" },
+				);
+			},
+		);
+
+		for (const method of ["GET", "HEAD"] as const) {
+			t.test(
+				`a failing asynchronous setCookie rejects the request (${method})`,
+				async (t) => {
+					const { app, listen }: Context = t.context;
+
+					app.get("/", setCookie("k=v"));
+
+					const origin = await listen();
+					const jar = asyncJar({ failPutCookie: new Error("put failed") });
+
+					await t.rejects(
+						request(origin, { dispatcher: withCookies(jar), method }),
+						{ message: "put failed" },
+					);
+				},
+			);
+		}
+
+		t.test(
+			"an abort while the asynchronous store looks up cookies rejects before the request is sent",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+
+				app.get("/", notReached(t));
+
+				const origin = await listen();
+				const jar = asyncJar({ delay: 100 });
+				const controller = new AbortController();
+
+				setTimeout(() => controller.abort(), 20);
+
+				await t.rejects(
+					request(origin, {
+						dispatcher: withCookies(jar),
+						signal: controller.signal,
+					}),
+					{ name: "AbortError" },
+				);
+
+				// Outlast the lookup: the request must still not be sent.
+				await sleep(150);
+			},
+		);
+
+		t.test(
+			"an abort while the response waits for the asynchronous setCookie reports one error and delivers no response",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+
+				app.get("/", async (_req, reply) =>
+					reply.header("set-cookie", "k=v").send("body"),
+				);
+
+				const origin = await listen();
+				const store = new DelayedAsyncCookieStore({ delay: 50 });
+				const jar = new CookieJar(store);
+				const events: string[] = [];
+				const reason = new Error("stop");
+				let requestController: Dispatcher.DispatchController | undefined;
+
+				const failed = new Promise<void>((resolve) => {
+					// onRequestStart marks a new-style handler: undici 7 would wrap it as a legacy one.
+					new Agent().compose(cookie({ jar })).dispatch(
+						{ origin, path: "/", method: "GET" },
+						{
+							onRequestStart: (controller) => {
+								requestController = controller;
+							},
+							onResponseStart: () => {
+								events.push("start");
+							},
+							onResponseData: () => {
+								events.push("data");
+							},
+							onResponseEnd: () => {
+								events.push("end");
+							},
+							onResponseError: (_controller, error) => {
+								events.push(`error:${error === reason}`);
+								resolve();
+							},
+						},
+					);
+				});
+
+				// The response is held: its Set-Cookie is being saved, the downstream has seen nothing.
+				await store.putStarted;
+				requestController?.abort(reason);
+				await failed;
+
+				await store.putFinished;
+				// Let the held response's continuation run.
+				await sleep(20);
+
+				t.same(events, ["error:true"]);
+				t.equal(await jar.getCookieString(origin), "k=v");
+			},
+		);
+
+		for (const [label, endQueued, expectedResumes] of [
+			["the end queued with it: no resume once the stream is over", true, 0],
+			["the end arriving later: resumes the paused response once", false, 1],
+		] as const) {
+			t.test(
+				`replays a response that arrived before the asynchronous setCookie finished in order, with ${label}`,
+				async (t) => {
+					const store = new DelayedAsyncCookieStore({ delay: 20 });
+					const jar = new CookieJar(store);
+					const events: string[] = [];
+					let pauses = 0;
+					let resumes = 0;
+
+					const controller: Dispatcher.DispatchController = {
+						aborted: false,
+						paused: false,
+						reason: null,
+						rawHeaders: [],
+						rawTrailers: [],
+						abort() {},
+						pause() {
+							pauses++;
+						},
+						resume() {
+							resumes++;
+						},
+					};
+
+					const done = new Promise<void>((resolve) => {
+						const fakeDispatch: Dispatcher["dispatch"] = (
+							_options,
+							handler,
+						) => {
+							handler.onResponseStart?.(
+								controller,
+								200,
+								{ "set-cookie": "k=v" },
+								"OK",
+							);
+							handler.onResponseData?.(controller, Buffer.from("a"));
+
+							if (endQueued) {
+								handler.onResponseEnd?.(controller, {});
+							} else {
+								void (async () => {
+									await store.putFinished;
+									// Let the held response's continuation run first.
+									await sleep(10);
+									handler.onResponseEnd?.(controller, {});
+								})();
+							}
+
+							return true;
+						};
+
+						cookie({ jar })(fakeDispatch)(
+							{ origin: "http://127.0.0.1:1", path: "/", method: "GET" },
+							{
+								onRequestStart: () => {},
+								onResponseStart: () => {
+									events.push("start");
+								},
+								onResponseData: () => {
+									events.push("data");
+								},
+								onResponseEnd: () => {
+									events.push("end");
+									resolve();
+								},
+							},
+						);
+					});
+
+					await done;
+
+					t.same(events, ["start", "data", "end"]);
+					t.equal(pauses, 1);
+					t.equal(resumes, expectedResumes);
+				},
+			);
+		}
+
+		const earlyErrors: [
+			string,
+			() => { jar: CookieJar; signal?: AbortSignal },
+			{ aborted: boolean; message: string; isReason: boolean },
+		][] = [
+			[
+				"a failing getCookies",
+				() => ({
+					jar: asyncJar({ failFindCookies: new Error("find failed") }),
+				}),
+				{ aborted: false, message: "find failed", isReason: false },
+			],
+			[
+				"an already-aborted signal",
+				() => ({
+					jar: asyncJar(),
+					signal: AbortSignal.abort(new Error("aborted")),
+				}),
+				{ aborted: true, message: "aborted", isReason: true },
+			],
+		];
+		for (const [label, setup, expected] of earlyErrors) {
+			t.test(
+				`reports ${label} before the dispatch with an inert controller`,
+				async (t) => {
+					const { jar, signal } = setup();
+					const options: Dispatcher.RequestOptions = {
+						origin: "http://127.0.0.1:1",
+						path: "/",
+						method: "GET",
+						signal,
+					};
+
+					const { controller, error } = await new Promise<{
+						controller: Dispatcher.DispatchController;
+						error: Error;
+					}>((resolve) => {
+						// onRequestStart marks a new-style handler: undici 7 would wrap it as a legacy one.
+						withCookies(jar).dispatch(options, {
+							onRequestStart: () => {},
+							onResponseError: (controller, error) =>
+								resolve({ controller, error }),
+						});
+					});
+
+					controller.pause();
+					controller.resume();
+					controller.abort(new Error("ignored"));
+
+					t.equal(error.message, expected.message);
+					t.equal(controller.aborted, expected.aborted);
+					t.equal(controller.paused, false);
+					t.equal(controller.reason, expected.isReason ? error : null);
+				},
+			);
+		}
+
+		t.test(
+			"keeps a downstream pause made in onResponseStart with an asynchronous store",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+
+				app.get("/", async () => "body");
+
+				const origin = await listen();
+				const events: string[] = [];
+				let paused: Dispatcher.DispatchController | undefined;
+
+				const done = new Promise<void>((resolve) => {
+					// onRequestStart marks a new-style handler: undici 7 would wrap it as a legacy one.
+					new Agent().compose(cookie({ jar: asyncJar() })).dispatch(
+						{ origin, path: "/", method: "GET" },
+						{
+							onRequestStart: () => {},
+							onResponseStart: (controller) => {
+								paused = controller;
+								controller.pause();
+								events.push(
+									`start rawHeaders:${Array.isArray(controller.rawHeaders)}`,
+								);
+							},
+							onResponseData: () => {
+								events.push("data");
+							},
+							onResponseEnd: (controller) => {
+								events.push(
+									`end rawTrailers:${Array.isArray(controller.rawTrailers)} reason:${controller.reason}`,
+								);
+								resolve();
+							},
+						},
+					);
+				});
+
+				await sleep(300);
+
+				t.strictSame(events, ["start rawHeaders:true"]);
+
+				paused?.resume();
+				await done;
+
+				t.strictSame(events, [
+					"start rawHeaders:true",
+					"data",
+					"end rawTrailers:true reason:null",
+				]);
+			},
+		);
+
+		t.test(
+			"fetch saves and sends cookies with an asynchronous store",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+
+				app.get("/set", async (_req, reply) =>
+					reply.header("set-cookie", "k=v").header("x-test", "1").send("saved"),
+				);
+				app.get("/echo", echoCookie);
+
+				const origin = await listen();
+				const dispatcher = withCookies(asyncJar());
+
+				const set = await fetch(`${origin}/set`, { dispatcher });
+
+				t.equal(set.headers.get("x-test"), "1");
+				t.equal(await set.text(), "saved");
+
+				const sent = await fetch(`${origin}/echo`, {
+					dispatcher,
+					headers: { cookie: "c=1" },
+				});
+
+				t.equal(await sent.text(), "k=v; c=1");
+			},
+		);
+
+		t.test(
+			"fetch aborted while the asynchronous store looks up cookies rejects",
+			async (t) => {
+				const { app, listen }: Context = t.context;
+
+				app.get("/", notReached(t));
+
+				const origin = await listen();
+				const jar = asyncJar({ delay: 100 });
+				const controller = new AbortController();
+
+				setTimeout(() => controller.abort(), 20);
+
+				await t.rejects(
+					fetch(origin, {
+						dispatcher: withCookies(jar),
+						signal: controller.signal,
+					}),
+					{ name: "AbortError" },
+				);
+
+				// Outlast the lookup: the request must still not be sent.
+				await sleep(150);
 			},
 		);
 

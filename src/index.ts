@@ -1,6 +1,6 @@
 import type { Duplex } from "node:stream";
 
-import { CookieJar } from "tough-cookie";
+import { type Cookie, CookieJar } from "tough-cookie";
 import { Agent, type Dispatcher } from "undici";
 
 type IncomingHttpHeaders = Parameters<
@@ -18,10 +18,6 @@ function validateCookieOptions(options: CookieOptions | undefined): CookieJar {
 		throw new TypeError("invalid cookies.jar");
 	}
 
-	if (!jar.store?.synchronous) {
-		throw new TypeError("an asynchronous cookie store is not supported.");
-	}
-
 	return jar;
 }
 
@@ -32,11 +28,10 @@ const isCookieName = (name: string) => name.toLowerCase() === "cookie";
 // undici accepts headers as an object, a flat [name, value, ...] array or an iterable of [name, value] pairs
 // (an array of tuples included, told apart by its first item). The result keeps the caller's shape, except
 // an iterable, which may be readable only once: it becomes an object, repeated names merged into arrays.
+// The headers are read at once, before an async store answers; the returned function adds the jar cookies.
 function withCookieHeader(
-	jar: CookieJar,
 	input: RequestHeaders,
-	requestUrl: string,
-): RequestHeaders {
+): (jarCookies: Cookie[]) => RequestHeaders {
 	const flat = Array.isArray(input) && !Array.isArray(input[0]);
 	const pairs: [string, unknown][] = [];
 
@@ -70,45 +65,44 @@ function withCookieHeader(
 
 		return items;
 	}, []);
-	const cookieHeader = createCookieHeaderValue(jar, passed, requestUrl);
 	const iterable = !flat && input != null && Symbol.iterator in input;
+	const hasCookie = pairs.some(([name]) => isCookieName(name));
 
-	if (
-		cookieHeader === "" &&
-		!iterable &&
-		!pairs.some(([name]) => isCookieName(name))
-	) {
-		return input;
-	}
+	return (jarCookies) => {
+		const cookieHeader = createCookieHeaderValue(jarCookies, passed);
 
-	const headers = pairs.filter(([name]) => !isCookieName(name));
+		if (cookieHeader === "" && !iterable && !hasCookie) {
+			return input;
+		}
 
-	if (cookieHeader !== "") {
-		headers.push(["cookie", cookieHeader]);
-	}
+		const headers = pairs.filter(([name]) => !isCookieName(name));
 
-	if (flat) {
-		return headers.flat() as string[];
-	}
+		if (cookieHeader !== "") {
+			headers.push(["cookie", cookieHeader]);
+		}
 
-	const merged = new Map<string, unknown>();
+		if (flat) {
+			return headers.flat() as string[];
+		}
 
-	for (const [name, value] of headers) {
-		merged.set(
-			name,
-			merged.has(name) ? [merged.get(name), value].flat() : value,
-		);
-	}
+		const merged = new Map<string, unknown>();
 
-	return Object.fromEntries(merged) as RequestHeaders;
+		for (const [name, value] of headers) {
+			merged.set(
+				name,
+				merged.has(name) ? [merged.get(name), value].flat() : value,
+			);
+		}
+
+		return Object.fromEntries(merged) as RequestHeaders;
+	};
 }
 
 // RFC 6265 §5.4: send every matching jar cookie, most specific path first; a caller-passed cookie replaces
 // every jar cookie with its name, whatever the path.
 function createCookieHeaderValue(
-	jar: CookieJar,
+	jarCookies: Cookie[],
 	passed: string[],
-	requestUrl: string,
 ): string {
 	const passedPairs = passed.reduce<string[]>((pairs, value) => {
 		for (const pair of value.split(";")) {
@@ -125,39 +119,40 @@ function createCookieHeaderValue(
 		passedPairs.map((pair) => pair.split("=", 1)[0].trim()),
 	);
 
-	const jarPairs = jar
-		.getCookiesSync(requestUrl)
-		.reduce<string[]>((pairs, cookie) => {
-			if (!passedNames.has(cookie.key)) {
-				pairs.push(cookie.cookieString());
-			}
+	const jarPairs = jarCookies.reduce<string[]>((pairs, cookie) => {
+		if (!passedNames.has(cookie.key)) {
+			pairs.push(cookie.cookieString());
+		}
 
-			return pairs;
-		}, []);
+		return pairs;
+	}, []);
 
 	return [...jarPairs, ...passedPairs].join("; ");
 }
 
+const toList = (value: string | string[] | undefined): string[] =>
+	value === undefined ? [] : Array.isArray(value) ? value : [value];
+
 class CookieHandler implements Dispatcher.DispatchHandler {
-	readonly #jar: CookieJar;
-	readonly #requestUrl: string;
-	readonly #handler: Dispatcher.DispatchHandler;
+	protected readonly jar: CookieJar;
+	protected readonly requestUrl: string;
+	protected readonly handler: Dispatcher.DispatchHandler;
 
 	constructor(
 		jar: CookieJar,
 		requestUrl: string,
 		handler: Dispatcher.DispatchHandler,
 	) {
-		this.#jar = jar;
-		this.#requestUrl = requestUrl;
-		this.#handler = handler;
+		this.jar = jar;
+		this.requestUrl = requestUrl;
+		this.handler = handler;
 	}
 
 	onRequestStart(
 		controller: Dispatcher.DispatchController,
 		context: unknown,
 	): void {
-		this.#handler.onRequestStart?.(controller, context);
+		this.handler.onRequestStart?.(controller, context);
 	}
 
 	onRequestUpgrade(
@@ -166,7 +161,7 @@ class CookieHandler implements Dispatcher.DispatchHandler {
 		headers: IncomingHttpHeaders,
 		socket: Duplex,
 	): void {
-		this.#handler.onRequestUpgrade?.(controller, statusCode, headers, socket);
+		this.handler.onRequestUpgrade?.(controller, statusCode, headers, socket);
 	}
 
 	onResponseStart(
@@ -175,13 +170,13 @@ class CookieHandler implements Dispatcher.DispatchHandler {
 		headers: IncomingHttpHeaders,
 		statusMessage?: string,
 	): void {
-		for (const setCookie of [headers["set-cookie"] ?? []].flat()) {
-			this.#jar.setCookieSync(String(setCookie), this.#requestUrl, {
+		for (const setCookie of toList(headers["set-cookie"])) {
+			this.jar.setCookieSync(setCookie, this.requestUrl, {
 				ignoreError: true,
 			});
 		}
 
-		this.#handler.onResponseStart?.(
+		this.handler.onResponseStart?.(
 			controller,
 			statusCode,
 			headers,
@@ -193,34 +188,173 @@ class CookieHandler implements Dispatcher.DispatchHandler {
 		controller: Dispatcher.DispatchController,
 		chunk: Buffer,
 	): void {
-		this.#handler.onResponseData?.(controller, chunk);
+		this.handler.onResponseData?.(controller, chunk);
 	}
 
 	onResponseEnd(
 		controller: Dispatcher.DispatchController,
 		trailers: IncomingHttpHeaders,
 	): void {
-		this.#handler.onResponseEnd?.(controller, trailers);
+		this.handler.onResponseEnd?.(controller, trailers);
 	}
 
 	onResponseError(
 		controller: Dispatcher.DispatchController,
 		error: Error,
 	): void {
-		this.#handler.onResponseError?.(controller, error);
+		this.handler.onResponseError?.(controller, error);
 	}
 
 	onResponseStarted(): void {
-		this.#handler.onResponseStarted?.();
+		this.handler.onResponseStarted?.();
 	}
 
 	onBodySent(chunk: Buffer): void {
-		this.#handler.onBodySent?.(chunk);
+		this.handler.onBodySent?.(chunk);
 	}
 
 	onRequestSent(): void {
-		this.#handler.onRequestSent?.();
+		this.handler.onRequestSent?.();
 	}
+}
+
+// Holds the response back until the async store has saved its cookies, so a redirect hop sends them.
+class AsyncCookieHandler extends CookieHandler {
+	#queue: (() => void)[] | undefined;
+	#done = false;
+	#downstream: Dispatcher.DispatchController | undefined;
+
+	// The controller the downstream handler sees: it remembers its own pause(), so the replay does not undo it.
+	#wrap(
+		controller: Dispatcher.DispatchController,
+	): Dispatcher.DispatchController {
+		this.#downstream ??= {
+			paused: false,
+			get aborted() {
+				return controller.aborted;
+			},
+			get reason() {
+				return controller.reason;
+			},
+			get rawHeaders() {
+				return controller.rawHeaders;
+			},
+			get rawTrailers() {
+				return controller.rawTrailers;
+			},
+			abort: controller.abort.bind(controller),
+			pause() {
+				(this as { paused: boolean }).paused = true;
+				controller.pause();
+			},
+			resume() {
+				(this as { paused: boolean }).paused = false;
+				controller.resume();
+			},
+		} as Dispatcher.DispatchController;
+		return this.#downstream;
+	}
+
+	#run(event: () => void): void {
+		if (this.#queue) {
+			this.#queue.push(event);
+		} else if (!this.#done) {
+			event();
+		}
+	}
+
+	onResponseStart(
+		controller: Dispatcher.DispatchController,
+		statusCode: number,
+		headers: IncomingHttpHeaders,
+		statusMessage?: string,
+	): void {
+		this.#run(() => {
+			const downstream = this.#wrap(controller);
+			const queue: (() => void)[] = [];
+			this.#queue = queue;
+			controller.pause();
+
+			Promise.all(
+				toList(headers["set-cookie"]).map((setCookie) =>
+					this.jar.setCookie(setCookie, this.requestUrl, {
+						ignoreError: true,
+					}),
+				),
+			)
+				.then(() => {
+					this.#queue = undefined;
+					this.#run(() =>
+						this.handler.onResponseStart?.(
+							downstream,
+							statusCode,
+							headers,
+							statusMessage,
+						),
+					);
+
+					for (const event of queue) {
+						this.#run(event);
+					}
+
+					if (!this.#queue && !this.#done && !downstream.paused) {
+						controller.resume();
+					}
+				})
+				.catch((error: Error) => {
+					controller.abort(error);
+
+					// abort() does nothing once the request has ended (HEAD), so report the error here.
+					if (!this.#done) {
+						this.onResponseError(controller, error);
+					}
+				});
+		});
+	}
+
+	onResponseData(
+		controller: Dispatcher.DispatchController,
+		chunk: Buffer,
+	): void {
+		this.#run(() => super.onResponseData(this.#wrap(controller), chunk));
+	}
+
+	onResponseEnd(
+		controller: Dispatcher.DispatchController,
+		trailers: IncomingHttpHeaders,
+	): void {
+		this.#run(() => {
+			this.#done = true;
+			super.onResponseEnd(this.#wrap(controller), trailers);
+		});
+	}
+
+	onResponseError(
+		controller: Dispatcher.DispatchController,
+		error: Error,
+	): void {
+		this.#done = true;
+		super.onResponseError(this.#wrap(controller), error);
+	}
+}
+
+// No controller exists before the dispatch; `aborted` stops an outer RetryHandler from retrying a caller abort.
+function reportError(
+	handler: Dispatcher.DispatchHandler,
+	error: Error,
+	aborted: boolean,
+): void {
+	handler.onResponseError?.(
+		{
+			aborted,
+			paused: false,
+			reason: aborted ? error : null,
+			abort() {},
+			pause() {},
+			resume() {},
+		},
+		error,
+	);
 }
 
 export function cookie(
@@ -234,18 +368,56 @@ export function cookie(
 				`${new URL(String(dispatchOptions.origin)).origin}${dispatchOptions.path}`,
 			).toString();
 
-			const headers = withCookieHeader(
-				jar,
-				dispatchOptions.headers,
-				requestUrl,
-			);
+			const addCookieHeader = withCookieHeader(dispatchOptions.headers);
+			const send = (jarCookies: Cookie[], cookieHandler: CookieHandler) => {
+				const headers = addCookieHeader(jarCookies);
 
-			return dispatch(
-				headers === dispatchOptions.headers
-					? dispatchOptions
-					: { ...dispatchOptions, headers },
-				new CookieHandler(jar, requestUrl, handler),
-			);
+				return dispatch(
+					headers === dispatchOptions.headers
+						? dispatchOptions
+						: { ...dispatchOptions, headers },
+					cookieHandler,
+				);
+			};
+
+			if (jar.store.synchronous) {
+				return send(
+					jar.getCookiesSync(requestUrl),
+					new CookieHandler(jar, requestUrl, handler),
+				);
+			}
+
+			// request() passes its signal in the options; after the dispatch undici handles the abort itself.
+			const { signal: requested } =
+				dispatchOptions as Dispatcher.RequestOptions;
+			const signal = requested instanceof AbortSignal ? requested : undefined;
+			const onAbort = () => reportError(handler, signal?.reason, true);
+
+			if (signal?.aborted) {
+				onAbort();
+				return true;
+			}
+
+			signal?.addEventListener("abort", onAbort, { once: true });
+
+			jar
+				.getCookies(requestUrl)
+				.then((jarCookies) => {
+					signal?.removeEventListener("abort", onAbort);
+
+					if (!signal?.aborted) {
+						send(jarCookies, new AsyncCookieHandler(jar, requestUrl, handler));
+					}
+				})
+				.catch((error: Error) => {
+					signal?.removeEventListener("abort", onAbort);
+
+					if (!signal?.aborted) {
+						reportError(handler, error, false);
+					}
+				});
+
+			return true;
 		};
 }
 

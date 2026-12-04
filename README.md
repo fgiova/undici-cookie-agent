@@ -17,7 +17,7 @@ A drop-in replacement for the undici part of [http-cookie-agent](https://github.
 npm install @fgiova/undici-cookie-agent undici tough-cookie
 ```
 
-Node.js >= 22.19, undici `^7 || ^8`, tough-cookie `^4 || ^5 || ^6` with a synchronous store (the default `MemoryCookieStore` is). With tough-cookie 4, TypeScript users also need `@types/tough-cookie`, because v4 ships no types.
+Node.js >= 22.19, undici `^7 || ^8`, tough-cookie `^4 || ^5 || ^6`. Both synchronous and asynchronous stores work (see [Asynchronous stores](#asynchronous-stores)). With tough-cookie 4, TypeScript users also need `@types/tough-cookie`, because v4 ships no types.
 
 ## Usage
 
@@ -47,13 +47,31 @@ const ownJarAgent = new CookieAgent();
 - No `Cookie` header is sent when there is nothing to send.
 - The caller's request options and headers are not changed.
 - `Set-Cookie` headers of every response are saved into the jar.
-- The jar is validated once, when the interceptor or agent is created: an asynchronous store throws a `TypeError`, and so does a missing jar passed to `cookie()`. `CookieAgent` creates a new `CookieJar` when it gets none, so each such agent has its own jar.
+- A missing jar passed to `cookie()` throws a `TypeError` when the interceptor is created. `CookieAgent` creates a new `CookieJar` when it gets none, so each such agent has its own jar.
 
 ### Compose order and redirects
 
 `compose()` wraps left to right, so the last interceptor is the outermost. With `compose(cookie({ jar }), interceptors.redirect())` the cookie interceptor sees every redirect hop: it saves the `Set-Cookie` of each hop and sends the updated cookies on the next one. With `compose(interceptors.redirect(), cookie({ jar }))` it sees only the first request and the final response.
 
 `fetch` follows redirects above the dispatcher, so every hop goes through the interceptor.
+
+### Asynchronous stores
+
+A jar can use any tough-cookie `Store` with `synchronous = false`, for example one backed by Redis or a database.
+
+```js
+const jar = new CookieJar(new MyAsyncStore());
+
+const dispatcher = new Agent().compose(cookie({ jar }), interceptors.redirect({ maxRedirections: 5 }));
+const agent = new CookieAgent({ cookies: { jar } });
+```
+
+- The request is held until `jar.getCookies` resolves, then sent with those cookies.
+- The response headers reach the caller, and the redirect interceptor on each hop, only after every `jar.setCookie` promise has resolved.
+- A jar or store error rejects the request, and so does an abort while the jar is working.
+- undici's own timeouts (`headersTimeout`, `bodyTimeout`, `connectTimeout`) do not cover the time spent waiting for the store, so the store should enforce its own timeouts, for example the Redis client's command timeout. An `AbortSignal` passed to `request()`, such as `AbortSignal.timeout()`, does interrupt the wait.
+- A synchronous store, such as the default `MemoryCookieStore`, keeps the synchronous path with no extra overhead.
+- It works on undici 7 and 8, with `request`, `fetch` and the other undici APIs.
 
 ## Migrating from http-cookie-agent
 
