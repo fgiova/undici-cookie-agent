@@ -1,7 +1,7 @@
 {
   "name": "@fgiova/undici-cookie-agent",
   "description": "tough-cookie CookieJar support for undici 7 and 8, sending every cookie that shares a name across paths.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "main": "./dist/cjs/index.js",
   "types": "./dist/cjs/index.d.ts",
   "module": "./dist/esm/index.mjs",

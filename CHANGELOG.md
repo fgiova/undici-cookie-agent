@@ -1,3 +1,10 @@
+## [1.0.1](https://github.com/fgiova/undici-cookie-agent/compare/1.0.0...1.0.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* keep the caller's request header shape downstream of cookie() ([dfdfb4f](https://github.com/fgiova/undici-cookie-agent/commit/dfdfb4f3d837be072d6d61a2528a05377a77d81d))
+
 # 1.0.0 (2026-12-03)
 
 
